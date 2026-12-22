@@ -207,10 +207,9 @@ class PCPRowParallelLinear(RowParallelLinear):
             input_parallel = input_
         else:
             input_parallel = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
-        output = None
         if self.pcp_mmrs is not None and pcp_output_indices is not None:
-            output = self.pcp_mmrs.try_run_pcp(input_parallel, token_indices=pcp_output_indices)
-        if output is None:
+            output = self.pcp_mmrs.run(input_parallel, token_indices=pcp_output_indices)
+        else:
             bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
             output = self.quant_method.apply(self, input_parallel, bias)
             # PCP contributions must be combined even when TP reduction is deferred.
