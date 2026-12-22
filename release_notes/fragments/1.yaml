@@ -1,0 +1,4 @@
+pr: 1
+entries:
+  - category: performance
+    text: GLM-5.3-Flash on Atlas A3 can fuse the BF16 output projection and reduce-scatter for eligible prefill context-parallel batches without a configuration change.
