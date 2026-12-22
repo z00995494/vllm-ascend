@@ -3,7 +3,9 @@
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
 import sys
+from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -184,7 +186,15 @@ class PCPColumnParallelLinear(ColumnParallelLinear):
 class PCPRowParallelLinear(RowParallelLinear):
     """Row-parallel projection reducing PCP and TP head contributions separately."""
 
-    def __init__(self, input_size: int, output_size: int, *, tp_group=None, **kwargs) -> None:
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        *,
+        tp_group=None,
+        mmrs_attention_layer_name: str | None = None,
+        **kwargs,
+    ) -> None:
         self.pcp_group = get_pcp_group() if tp_group is None else None
         self.tp_group = get_tp_group() if tp_group is None else tp_group
         rank = self.tp_group.rank_in_group
@@ -201,6 +211,14 @@ class PCPRowParallelLinear(RowParallelLinear):
         self.tp_rank = rank
         self.update_param_tp_status()
         self.pcp_mmrs: SequenceParallelMMReduceScatterOp | None = None
+        if self.pcp_group is not None and self.pcp_group.world_size > 1:
+            self.pcp_mmrs = SequenceParallelMMReduceScatterOp(
+                self,
+                attention_layer_name=mmrs_attention_layer_name,
+                min_tokens=1,
+                max_tokens=sys.maxsize,
+                pcp_group=self.pcp_group,
+            )
 
     def forward(self, input_, pcp_output_indices=None):
         if self.input_is_parallel:
@@ -214,10 +232,7 @@ class PCPRowParallelLinear(RowParallelLinear):
             output = self.quant_method.apply(self, input_parallel, bias)
             # PCP contributions must be combined even when TP reduction is deferred.
             if self.pcp_group is not None and self.pcp_group.world_size > 1:
-                if pcp_output_indices is not None:
-                    output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-                else:
-                    output = self.pcp_group.all_reduce(output)
+                output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
             if self.pcp_group is None and pcp_output_indices is not None:
                 output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
@@ -434,13 +449,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         column_linear = ColumnParallelLinear
         merged_linear = _Glm5NextMergedColumnParallelLinear
-        row_linear = RowParallelLinear
+        row_linear: Callable[..., RowParallelLinear] = RowParallelLinear
         if self.pcp_size > 1:
             self.tp_size = get_kda_parallel_size(vllm_config.parallel_config)
             self.tp_rank = _get_kda_parallel_rank(get_tp_group(), self.pcp_group)
             column_linear = PCPColumnParallelLinear
             merged_linear = PCPGlm5NextMergedColumnParallelLinear
-            row_linear = PCPRowParallelLinear
+            row_linear = partial(
+                PCPRowParallelLinear,
+                mmrs_attention_layer_name=prefix if get_ascend_device_type() == AscendDeviceType.A3 else None,
+            )
 
         self.head_dim = config.linear_head_dim
         self.num_heads = config.linear_num_heads
@@ -554,14 +572,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             quant_config=saved_quant_config,
             prefix=f"{prefix}.o_proj",
         )
-        if isinstance(self.o_proj, PCPRowParallelLinear) and get_ascend_device_type() == AscendDeviceType.A3:
-            self.o_proj.pcp_mmrs = SequenceParallelMMReduceScatterOp(
-                self.o_proj,
-                attention_layer_name=prefix,
-                min_tokens=1,
-                max_tokens=sys.maxsize,
-                pcp_group=self.pcp_group,
-            )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
