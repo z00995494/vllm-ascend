@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
+import sys
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -32,12 +33,15 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
+from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
@@ -196,21 +200,25 @@ class PCPRowParallelLinear(RowParallelLinear):
         self.tp_size = shard_count
         self.tp_rank = rank
         self.update_param_tp_status()
+        self.pcp_mmrs: SequenceParallelMMReduceScatterOp | None = None
 
     def forward(self, input_, pcp_output_indices=None):
         if self.input_is_parallel:
             input_parallel = input_
         else:
             input_parallel = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
-        bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
-        output = self.quant_method.apply(self, input_parallel, bias)
-        # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
-        # It does not reduce over PCP, so always combine those shards here.
-        if self.pcp_group is not None and self.pcp_group.world_size > 1:
-            if pcp_output_indices is not None:
-                output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-            else:
-                output = self.pcp_group.all_reduce(output)
+        output = None
+        if self.pcp_mmrs is not None and pcp_output_indices is not None:
+            output = self.pcp_mmrs.try_run_pcp(input_parallel, token_indices=pcp_output_indices)
+        if output is None:
+            bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
+            output = self.quant_method.apply(self, input_parallel, bias)
+            # PCP contributions must be combined even when TP reduction is deferred.
+            if self.pcp_group is not None and self.pcp_group.world_size > 1:
+                if pcp_output_indices is not None:
+                    output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+                else:
+                    output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
             if self.pcp_group is None and pcp_output_indices is not None:
                 output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
@@ -547,6 +555,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             quant_config=saved_quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        if isinstance(self.o_proj, PCPRowParallelLinear) and get_ascend_device_type() == AscendDeviceType.A3:
+            self.o_proj.pcp_mmrs = SequenceParallelMMReduceScatterOp(
+                self.o_proj,
+                attention_layer_name=prefix,
+                min_tokens=1,
+                max_tokens=sys.maxsize,
+                pcp_group=self.pcp_group,
+            )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
