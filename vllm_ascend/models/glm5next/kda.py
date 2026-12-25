@@ -207,7 +207,10 @@ class PCPRowParallelLinear(RowParallelLinear):
             shard_count *= self.pcp_group.world_size
         # The pinned RowParallelLinear has no rank/size overrides. Allocate
         # the local input shard, then bind its inherited weight loaders to the combined rank.
-        if tp_first:
+        self.tp_first = (
+            tp_first and self.pcp_group is not None and self.pcp_group.world_size > 1 and self.tp_group.world_size > 1
+        )
+        if self.tp_first:
             kwargs["reduce_results"] = False
         super().__init__(divide(input_size, shard_count), output_size, disable_tp=True, **kwargs)
         self.input_size = input_size
@@ -215,22 +218,17 @@ class PCPRowParallelLinear(RowParallelLinear):
         self.tp_size = shard_count
         self.tp_rank = rank
         self.update_param_tp_status()
-        self.pcp_mmrs: SequenceParallelMMReduceScatterOp | None = None
-        self.tp_first_mmrs = False
-        if self.pcp_group is not None and self.pcp_group.world_size > 1 and mmrs_attention_layer_name is not None:
-            use_tp_first = (
-                tp_first and self.tp_group.world_size in SequenceParallelMMReduceScatterOp.SUPPORTED_GROUP_SIZES
-            )
+        self.tp_mmrs: SequenceParallelMMReduceScatterOp | None = None
+        if self.tp_first and mmrs_attention_layer_name is not None:
             mmrs = SequenceParallelMMReduceScatterOp(
                 self,
                 attention_layer_name=mmrs_attention_layer_name,
                 min_tokens=1,
                 max_tokens=sys.maxsize,
-                context_parallel_mode="tp_first" if use_tp_first else "pcp",
+                allow_prefill_context_parallel=True,
             )
             if mmrs.enabled:
-                self.pcp_mmrs = mmrs
-                self.tp_first_mmrs = use_tp_first
+                self.tp_mmrs = mmrs
 
     def _pack_tp_first(self, input_: torch.Tensor, pcp_size: int) -> torch.Tensor:
         # Pad each PCP destination as SP would pad its local token rows.
@@ -243,33 +241,36 @@ class PCPRowParallelLinear(RowParallelLinear):
         # TP receives one chunk containing a shard for each PCP destination.
         return pcp_rows.reshape(pcp_size, tp_size, -1, width).transpose(0, 1).reshape(-1, width)
 
+    def _project(self, input_: torch.Tensor) -> torch.Tensor:
+        bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
+        return self.quant_method.apply(self, input_, bias)
+
     def forward(self, input_, pcp_output_indices=None):
         if self.input_is_parallel:
             input_parallel = input_
         else:
             input_parallel = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
-        if self.pcp_mmrs is not None and pcp_output_indices is not None:
-            assert self.pcp_group is not None
-            ordered_input = input_parallel[pcp_output_indices]
-            if self.tp_first_mmrs:
-                ordered_input = self._pack_tp_first(ordered_input, self.pcp_group.world_size)
-            output = self.pcp_mmrs.run(ordered_input)
-            if self.tp_first_mmrs:
-                output = self.pcp_group.reduce_scatter(output, dim=0)
-        else:
-            bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
-            output = self.quant_method.apply(self, input_parallel, bias)
-            # PCP contributions must be combined even when TP reduction is deferred.
-            if self.pcp_group is not None and self.pcp_group.world_size > 1:
-                if pcp_output_indices is None:
-                    output = self.pcp_group.all_reduce(output)
-                else:
-                    output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-        if self.reduce_results and self.tp_group.world_size > 1:
-            if self.pcp_group is None and pcp_output_indices is not None:
-                output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+        pcp_group = self.pcp_group
+        if pcp_group is not None and pcp_group.world_size > 1 and pcp_output_indices is not None:
+            if self.tp_mmrs is not None:
+                ordered_input = self._pack_tp_first(input_parallel[pcp_output_indices], pcp_group.world_size)
+                output = self.tp_mmrs.run(ordered_input)
             else:
-                output = self.tp_group.all_reduce(output)
+                output = self._project(input_parallel)[pcp_output_indices]
+                if self.tp_first:
+                    output = sp_reduce_scatter(self._pack_tp_first(output, pcp_group.world_size))
+                elif self.reduce_results and self.tp_group.world_size > 1:
+                    output = self.tp_group.all_reduce(output)
+            output = pcp_group.reduce_scatter(output, dim=0)
+        else:
+            output = self._project(input_parallel)
+            if pcp_group is not None and pcp_group.world_size > 1:
+                output = pcp_group.all_reduce(output)
+            if self.reduce_results and self.tp_group.world_size > 1:
+                if pcp_group is None and pcp_output_indices is not None:
+                    output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+                else:
+                    output = self.tp_group.all_reduce(output)
         if not self.return_bias:
             return output
         return output, self.bias if self.skip_bias_add else None
@@ -605,7 +606,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             quant_config=saved_quant_config,
             prefix=f"{prefix}.o_proj",
         )
-        self.output_is_sequence_parallel = isinstance(self.o_proj, PCPRowParallelLinear) and self.o_proj.tp_first_mmrs
+        self.output_is_sequence_parallel = isinstance(self.o_proj, PCPRowParallelLinear) and self.o_proj.tp_first
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
