@@ -218,7 +218,9 @@ class PCPRowParallelLinear(RowParallelLinear):
         self.pcp_mmrs: SequenceParallelMMReduceScatterOp | None = None
         self.tp_first_mmrs = False
         if self.pcp_group is not None and self.pcp_group.world_size > 1 and mmrs_attention_layer_name is not None:
-            use_tp_first = tp_first and self.tp_group.world_size in SequenceParallelMMReduceScatterOp.SUPPORTED_GROUP_SIZES
+            use_tp_first = (
+                tp_first and self.tp_group.world_size in SequenceParallelMMReduceScatterOp.SUPPORTED_GROUP_SIZES
+            )
             mmrs = SequenceParallelMMReduceScatterOp(
                 self,
                 attention_layer_name=mmrs_attention_layer_name,

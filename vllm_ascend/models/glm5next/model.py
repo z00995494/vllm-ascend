@@ -380,8 +380,8 @@ class Glm5NextDecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         # Cached for the hot forward path (isinstance per layer per step).
         self._mlp_is_moe = isinstance(self.mlp, Glm5NextMoE)
-        # In SP, the attention output projection leaves a partial sum; the
-        # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
+        # In SP, attention leaves a TP partial sum unless KDA's MMRS
+        # already returns a TP token shard.
         if self.is_sequence_parallel:
             self.self_attn.o_proj.reduce_results = False
         self._attention_returns_sp = (
