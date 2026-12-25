@@ -224,7 +224,6 @@ class PCPRowParallelLinear(RowParallelLinear):
                 attention_layer_name=mmrs_attention_layer_name,
                 min_tokens=1,
                 max_tokens=sys.maxsize,
-                allow_prefill_context_parallel=True,
             )
             if mmrs.enabled:
                 self.tp_mmrs = mmrs
