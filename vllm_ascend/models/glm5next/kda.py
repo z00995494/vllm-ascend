@@ -40,7 +40,6 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
-from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
@@ -258,7 +257,8 @@ class PCPRowParallelLinear(RowParallelLinear):
             else:
                 output = self._project(input_parallel)[pcp_output_indices]
                 if self.tp_first:
-                    output = sp_reduce_scatter(self._pack_tp_first(output, pcp_group.world_size))
+                    packed_output = self._pack_tp_first(output, pcp_group.world_size)
+                    output = SequenceParallelMMReduceScatterOp.reduce_scatter(packed_output)
                 elif self.reduce_results and self.tp_group.world_size > 1:
                     output = self.tp_group.all_reduce(output)
             output = pcp_group.reduce_scatter(output, dim=0)
@@ -268,7 +268,9 @@ class PCPRowParallelLinear(RowParallelLinear):
                 output = pcp_group.all_reduce(output)
             if self.reduce_results and self.tp_group.world_size > 1:
                 if pcp_group is None and pcp_output_indices is not None:
-                    output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+                    output = SequenceParallelMMReduceScatterOp.reduce_scatter(
+                        output[pcp_output_indices], tp_group=self.tp_group
+                    )
                 else:
                     output = self.tp_group.all_reduce(output)
         if not self.return_bias:
@@ -801,7 +803,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             elif self.projection_tp is not None:
                 output = output[:local_num_tokens]
             if self.output_is_sequence_parallel:
-                output = sp_reduce_scatter(output)
+                output = SequenceParallelMMReduceScatterOp.reduce_scatter(output)
         if output_buffer is None:
             return output
         output_buffer.copy_(output)
