@@ -9,6 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -39,6 +40,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
+from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
@@ -193,6 +195,7 @@ class PCPRowParallelLinear(RowParallelLinear):
         *,
         tp_group=None,
         mmrs_attention_layer_name: str | None = None,
+        tp_first: bool = False,
         **kwargs,
     ) -> None:
         self.pcp_group = get_pcp_group() if tp_group is None else None
@@ -204,6 +207,8 @@ class PCPRowParallelLinear(RowParallelLinear):
             shard_count *= self.pcp_group.world_size
         # The pinned RowParallelLinear has no rank/size overrides. Allocate
         # the local input shard, then bind its inherited weight loaders to the combined rank.
+        if tp_first:
+            kwargs["reduce_results"] = False
         super().__init__(divide(input_size, shard_count), output_size, disable_tp=True, **kwargs)
         self.input_size = input_size
         self.disable_tp = False
@@ -211,14 +216,30 @@ class PCPRowParallelLinear(RowParallelLinear):
         self.tp_rank = rank
         self.update_param_tp_status()
         self.pcp_mmrs: SequenceParallelMMReduceScatterOp | None = None
-        if self.pcp_group is not None and self.pcp_group.world_size > 1:
-            self.pcp_mmrs = SequenceParallelMMReduceScatterOp(
+        self.tp_first_mmrs = False
+        if self.pcp_group is not None and self.pcp_group.world_size > 1 and mmrs_attention_layer_name is not None:
+            use_tp_first = tp_first and self.tp_group.world_size in SequenceParallelMMReduceScatterOp.SUPPORTED_GROUP_SIZES
+            mmrs = SequenceParallelMMReduceScatterOp(
                 self,
                 attention_layer_name=mmrs_attention_layer_name,
                 min_tokens=1,
                 max_tokens=sys.maxsize,
-                pcp_group=self.pcp_group,
+                context_parallel_mode="tp_first" if use_tp_first else "pcp",
             )
+            if mmrs.enabled:
+                self.pcp_mmrs = mmrs
+                self.tp_first_mmrs = use_tp_first
+
+    def _pack_tp_first(self, input_: torch.Tensor, pcp_size: int) -> torch.Tensor:
+        # Pad each PCP destination as SP would pad its local token rows.
+        tp_size = self.tp_group.world_size
+        width = input_.shape[1]
+        pcp_rows = input_.reshape(pcp_size, -1, width)
+        padding = (-pcp_rows.shape[1]) % tp_size
+        if padding:
+            pcp_rows = F.pad(pcp_rows, (0, 0, 0, padding))
+        # TP receives one chunk containing a shard for each PCP destination.
+        return pcp_rows.reshape(pcp_size, tp_size, -1, width).transpose(0, 1).reshape(-1, width)
 
     def forward(self, input_, pcp_output_indices=None):
         if self.input_is_parallel:
@@ -226,13 +247,22 @@ class PCPRowParallelLinear(RowParallelLinear):
         else:
             input_parallel = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
         if self.pcp_mmrs is not None and pcp_output_indices is not None:
-            output = self.pcp_mmrs.run(input_parallel, token_indices=pcp_output_indices)
+            assert self.pcp_group is not None
+            ordered_input = input_parallel[pcp_output_indices]
+            if self.tp_first_mmrs:
+                ordered_input = self._pack_tp_first(ordered_input, self.pcp_group.world_size)
+            output = self.pcp_mmrs.run(ordered_input)
+            if self.tp_first_mmrs:
+                output = self.pcp_group.reduce_scatter(output, dim=0)
         else:
             bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
             output = self.quant_method.apply(self, input_parallel, bias)
             # PCP contributions must be combined even when TP reduction is deferred.
             if self.pcp_group is not None and self.pcp_group.world_size > 1:
-                output = self.pcp_group.all_reduce(output)
+                if pcp_output_indices is None:
+                    output = self.pcp_group.all_reduce(output)
+                else:
+                    output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
         if self.reduce_results and self.tp_group.world_size > 1:
             if self.pcp_group is None and pcp_output_indices is not None:
                 output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
@@ -458,6 +488,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             row_linear = partial(
                 PCPRowParallelLinear,
                 mmrs_attention_layer_name=prefix if get_ascend_device_type() == AscendDeviceType.A3 else None,
+                tp_first=getattr(config, "mhc", False) and vllm_config.parallel_config.use_sequence_parallel_moe,
             )
 
         self.head_dim = config.linear_head_dim
@@ -572,6 +603,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             quant_config=saved_quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        self.output_is_sequence_parallel = isinstance(self.o_proj, PCPRowParallelLinear) and self.o_proj.tp_first_mmrs
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -635,7 +667,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         if self._needs_output_buffer:
             # Allocate before the break so replay writes to the address captured downstream.
-            output = torch.empty_like(hidden_states)
+            if self.output_is_sequence_parallel:
+                tp_size = get_tp_group().world_size
+                local_rows = (hidden_states.shape[0] + tp_size - 1) // tp_size
+                output = hidden_states.new_empty((local_rows, self.hidden_size))
+            else:
+                output = torch.empty_like(hidden_states)
             self._forward(hidden_states, output)
             return output
 
@@ -753,13 +790,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 assert pcp_context is not None
                 local_start = self.pcp_rank * local_num_tokens
                 local_indices = pcp_context.padded_gather_idx[local_start : local_start + local_num_tokens]
-                if output_buffer is None:
-                    return torch.index_select(output, 0, local_indices)
-                # Preserve the graph-owned output address on the fallback path.
-                torch.index_select(output, 0, local_indices, out=output_buffer)
-                return None
-            if self.projection_tp is not None:
+                if output_buffer is not None and not self.output_is_sequence_parallel:
+                    # Preserve the graph-owned output address on the fallback path.
+                    torch.index_select(output, 0, local_indices, out=output_buffer)
+                    return None
+                output = torch.index_select(output, 0, local_indices)
+            elif self.projection_tp is not None:
                 output = output[:local_num_tokens]
+            if self.output_is_sequence_parallel:
+                output = sp_reduce_scatter(output)
         if output_buffer is None:
             return output
         output_buffer.copy_(output)
